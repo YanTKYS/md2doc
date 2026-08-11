@@ -22,6 +22,7 @@ internal static class MarkdownParser
     private static readonly Regex CodePattern = new(@"`(.+?)`", RegexOptions.Compiled);
     private static readonly Regex BrTagPattern = new(@"<br\s*/?>", RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex HrPattern = new(@"^[-*_]{3,}\s*$", RegexOptions.Compiled);
+    private static readonly Regex CodeFencePattern = new(@"^(```|~~~)", RegexOptions.Compiled);
     private static readonly Regex PageBreakPattern = new(
         @"^(<!--\s*pagebreak\s*-->|---pagebreak---)$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
@@ -69,12 +70,29 @@ internal static class MarkdownParser
                 continue;
             }
 
+            // コードブロック（``` / ~~~ 囲み）。囲み行は出力せず、
+            // 中身は記法変換せずそのまま段落にする。
+            if (CodeFencePattern.IsMatch(line))
+            {
+                i++;
+                while (i < lines.Length && !CodeFencePattern.IsMatch(lines[i].TrimEnd()))
+                {
+                    blocks.Add(new Block { Kind = BlockKind.Paragraph, Text = lines[i].TrimEnd() });
+                    i++;
+                }
+                if (i < lines.Length) i++; // 閉じ側の囲み行を読み飛ばす
+                continue;
+            }
+
             var headingMatch = HeadingPattern.Match(line);
             if (headingMatch.Success)
             {
-                var level = Math.Min(headingMatch.Groups[1].Value.Length, 3);
+                var rawLevel = headingMatch.Groups[1].Value.Length;
+                var level = Math.Min(rawLevel, 3);
                 var text = ParseInline(headingMatch.Groups[2].Value);
-                if (numberHeadings)
+                // 見出し番号は H1〜H3 のみ付与する。H4 以上は H3 スタイルで出力するが、
+                // 番号カウンタは更新しない（Open XML 方式と同じ挙動にそろえる）。
+                if (numberHeadings && rawLevel <= 3)
                 {
                     headingCounters[level - 1]++;
                     for (int j = level; j < 3; j++) headingCounters[j] = 0;

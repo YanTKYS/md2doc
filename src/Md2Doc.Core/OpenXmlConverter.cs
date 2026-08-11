@@ -26,8 +26,17 @@ public static class OpenXmlConverter
         @"^(<!--\s*pagebreak\s*-->|---pagebreak---)$",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
-    private const int BulletNumId = 1;       // numId=1: 箇条書き（文書全体で共有）
-    private const int OrderedAbstractId = 1; // abstractNumId=1: 順序付きリストの雛形
+    private const int BulletNumId = 1;        // numId=1: 箇条書き（文書全体で共有）
+    private const int BulletAbstractId = 0;   // abstractNumId=0: 箇条書きの雛形
+    private const int OrderedAbstractId = 1;  // abstractNumId=1: 順序付きリストの雛形
+    private const int MaxListLevel = 2;       // リストの最大階層（0 起点なので 3 階層）
+
+    private static readonly string[] BulletChars = ["•", "○", "・"];
+
+    private const string CodeFontName = "Courier New";
+
+    // 表の既定幅（twips）。A4 縦・標準余白時の本文幅に相当する。
+    private const int TableWidthTwips = 9360;
 
     // ────────────────────────────────────────────────────────────────────
     // Public entry point（WordInteropConverter と同一シグネチャ）
@@ -45,8 +54,34 @@ public static class OpenXmlConverter
         var mdDoc = Markdown.Parse(markdown, pipeline);
         progress?.Report(10);
 
-        using var wordDoc = WordprocessingDocument.Create(
-            outputPath, WordprocessingDocumentType.Document);
+        // 変換途中で失敗しても既存の出力ファイルを壊さないよう、
+        // 一時ファイルへ書き出してから出力先へ移動する。
+        var tempPath = outputPath + ".tmp";
+        try
+        {
+            WriteDocument(tempPath, mdDoc,
+                bodyFontName, bodyFontSize, numberHeadings,
+                headerText, headerAlignment, addPageNumbers, footerAlignment, progress);
+            File.Move(tempPath, outputPath, overwrite: true);
+        }
+        catch
+        {
+            TryDeleteTempFile(tempPath);
+            throw;
+        }
+
+        progress?.Report(95);
+    }
+
+    private static void WriteDocument(
+        string path, MarkdownDocument mdDoc,
+        string bodyFontName, double bodyFontSize,
+        bool numberHeadings,
+        string? headerText, int headerAlignment,
+        bool addPageNumbers, int footerAlignment,
+        IProgress<int>? progress)
+    {
+        using var wordDoc = WordprocessingDocument.Create(path, WordprocessingDocumentType.Document);
 
         var mainPart = wordDoc.AddMainDocumentPart();
         var body = new Body();
@@ -69,37 +104,60 @@ public static class OpenXmlConverter
         if (body.LastChild is not Paragraph)
             body.Append(new Paragraph());
 
-        bool hasSect = !string.IsNullOrEmpty(headerText) || addPageNumbers;
-        if (hasSect)
-        {
-            var sectPr = new SectionProperties();
-            if (!string.IsNullOrEmpty(headerText))
-            {
-                var hp = mainPart.AddNewPart<HeaderPart>();
-                hp.Header = BuildHeader(headerText, headerAlignment, bodyFontName, bodyFontSize);
-                hp.Header.Save();
-                sectPr.Append(new HeaderReference
-                {
-                    Type = HeaderFooterValues.Default,
-                    Id = mainPart.GetIdOfPart(hp),
-                });
-            }
-            if (addPageNumbers)
-            {
-                var fp = mainPart.AddNewPart<FooterPart>();
-                fp.Footer = BuildFooter(footerAlignment, bodyFontName, bodyFontSize);
-                fp.Footer.Save();
-                sectPr.Append(new FooterReference
-                {
-                    Type = HeaderFooterValues.Default,
-                    Id = mainPart.GetIdOfPart(fp),
-                });
-            }
-            body.Append(sectPr);
-        }
+        AppendSectionProperties(mainPart, body,
+            headerText, headerAlignment, addPageNumbers, footerAlignment,
+            bodyFontName, bodyFontSize);
 
         mainPart.Document.Save();
-        progress?.Report(95);
+    }
+
+    private static void AppendSectionProperties(
+        MainDocumentPart mainPart, Body body,
+        string? headerText, int headerAlignment,
+        bool addPageNumbers, int footerAlignment,
+        string fontName, double fontSize)
+    {
+        if (string.IsNullOrEmpty(headerText) && !addPageNumbers) return;
+
+        var sectPr = new SectionProperties();
+
+        if (!string.IsNullOrEmpty(headerText))
+        {
+            var hp = mainPart.AddNewPart<HeaderPart>();
+            hp.Header = BuildHeader(headerText, headerAlignment, fontName, fontSize);
+            hp.Header.Save();
+            sectPr.Append(new HeaderReference
+            {
+                Type = HeaderFooterValues.Default,
+                Id = mainPart.GetIdOfPart(hp),
+            });
+        }
+
+        if (addPageNumbers)
+        {
+            var fp = mainPart.AddNewPart<FooterPart>();
+            fp.Footer = BuildFooter(footerAlignment, fontName, fontSize);
+            fp.Footer.Save();
+            sectPr.Append(new FooterReference
+            {
+                Type = HeaderFooterValues.Default,
+                Id = mainPart.GetIdOfPart(fp),
+            });
+        }
+
+        body.Append(sectPr);
+    }
+
+    private static void TryDeleteTempFile(string path)
+    {
+        try
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+        catch
+        {
+            // 一時ファイルの削除失敗は利用者へ通知すべき事象ではない
+        }
     }
 
     // ────────────────────────────────────────────────────────────────────
@@ -166,35 +224,43 @@ public static class OpenXmlConverter
         var part = mainPart.AddNewPart<NumberingDefinitionsPart>();
         var numbering = new Numbering();
 
-        // abstractNumId=0: 箇条書き（•）
-        var absBullet = new AbstractNum { AbstractNumberId = 0 };
-        absBullet.Append(new MultiLevelType { Val = MultiLevelValues.SingleLevel });
-        var lvlBullet = new Level { LevelIndex = 0 };
-        lvlBullet.Append(new StartNumberingValue { Val = 1 });
-        lvlBullet.Append(new NumberingFormat { Val = NumberFormatValues.Bullet });
-        lvlBullet.Append(new LevelText { Val = "•" });
-        lvlBullet.Append(new LevelJustification { Val = LevelJustificationValues.Left });
-        absBullet.Append(lvlBullet);
-        numbering.Append(absBullet);
+        // AbstractNum は Num より前に置く必要がある（OOXML のスキーマ順）
+        numbering.Append(CreateAbstractNum(BulletAbstractId, ordered: false));
+        numbering.Append(CreateAbstractNum(OrderedAbstractId, ordered: true));
 
-        // abstractNumId=1: 順序付きリスト（%1.）
-        var absOrdered = new AbstractNum { AbstractNumberId = OrderedAbstractId };
-        absOrdered.Append(new MultiLevelType { Val = MultiLevelValues.SingleLevel });
-        var lvlOrdered = new Level { LevelIndex = 0 };
-        lvlOrdered.Append(new StartNumberingValue { Val = 1 });
-        lvlOrdered.Append(new NumberingFormat { Val = NumberFormatValues.Decimal });
-        lvlOrdered.Append(new LevelText { Val = "%1." });
-        lvlOrdered.Append(new LevelJustification { Val = LevelJustificationValues.Left });
-        absOrdered.Append(lvlOrdered);
-        numbering.Append(absOrdered);
-
-        // numId=1: 箇条書きインスタンス（文書全体で共有）
+        // numId=1: 箇条書きインスタンス（番号を振らないため文書全体で共有できる）
         var numBullet = new NumberingInstance { NumberID = BulletNumId };
-        numBullet.Append(new AbstractNumId { Val = 0 });
+        numBullet.Append(new AbstractNumId { Val = BulletAbstractId });
         numbering.Append(numBullet);
 
         part.Numbering = numbering;
         return part;
+    }
+
+    private static AbstractNum CreateAbstractNum(int abstractId, bool ordered)
+    {
+        var abs = new AbstractNum { AbstractNumberId = abstractId };
+        abs.Append(new MultiLevelType { Val = MultiLevelValues.Multilevel });
+        for (int level = 0; level <= MaxListLevel; level++)
+            abs.Append(CreateNumberingLevel(level, ordered));
+        return abs;
+    }
+
+    private static Level CreateNumberingLevel(int level, bool ordered)
+    {
+        var lvl = new Level { LevelIndex = level };
+        lvl.Append(new StartNumberingValue { Val = 1 });
+        lvl.Append(new NumberingFormat
+        {
+            Val = ordered ? NumberFormatValues.Decimal : NumberFormatValues.Bullet,
+        });
+        // 順序付きリストは自階層のカウンタのみ表示する（例: 第2階層 → "%2."）
+        lvl.Append(new LevelText { Val = ordered ? $"%{level + 1}." : BulletChars[level] });
+        lvl.Append(new LevelJustification { Val = LevelJustificationValues.Left });
+        // 階層ごとに 360twips（0.25インチ）ずつ字下げする
+        lvl.Append(new PreviousParagraphProperties(
+            new Indentation { Left = (360 * (level + 2)).ToString(), Hanging = "360" }));
+        return lvl;
     }
 
     // 順序付きリストが複数ある場合に番号がリセットされるよう、
@@ -204,9 +270,12 @@ public static class OpenXmlConverter
         int numId = ctx.NextOrderedNumId++;
         var num = new NumberingInstance { NumberID = numId };
         num.Append(new AbstractNumId { Val = OrderedAbstractId });
-        var lvlOverride = new LevelOverride { LevelIndex = 0 };
-        lvlOverride.Append(new StartOverrideNumberingValue { Val = 1 });
-        num.Append(lvlOverride);
+        for (int level = 0; level <= MaxListLevel; level++)
+        {
+            var lvlOverride = new LevelOverride { LevelIndex = level };
+            lvlOverride.Append(new StartOverrideNumberingValue { Val = 1 });
+            num.Append(lvlOverride);
+        }
         ctx.NumberingPart.Numbering.Append(num);
         return numId;
     }
@@ -220,7 +289,7 @@ public static class OpenXmlConverter
         var header = new Header();
         var para = new Paragraph();
         para.Append(new ParagraphProperties(new Justification { Val = ToJustification(alignment) }));
-        para.Append(MakePlainRun(text, fontName, fontSize));
+        para.Append(MakeRun(text, fontName, fontSize));
         header.Append(para);
         return header;
     }
@@ -271,8 +340,7 @@ public static class OpenXmlConverter
                 break;
 
             case ParagraphBlock p:
-                var text = ExtractText(p.Inline);
-                if (PageBreakPattern.IsMatch(text.Trim()))
+                if (PageBreakPattern.IsMatch(ExtractText(p.Inline).Trim()))
                     body.Append(RenderPageBreak());
                 else
                     body.Append(RenderBodyParagraph(p.Inline, ctx));
@@ -284,6 +352,10 @@ public static class OpenXmlConverter
 
             case MdTable table:
                 body.Append(RenderTable(table, ctx));
+                break;
+
+            case CodeBlock code:
+                RenderCodeBlock(body, code, ctx);
                 break;
 
             case HtmlBlock html:
@@ -320,15 +392,15 @@ public static class OpenXmlConverter
                 2 => $"{ctx.HeadingCounters[0]}.{ctx.HeadingCounters[1]} ",
                 _ => $"{ctx.HeadingCounters[0]}.{ctx.HeadingCounters[1]}.{ctx.HeadingCounters[2]} ",
             };
-            para.Append(MakePlainRun(prefix, ctx.FontName, fontSize: null));
+            para.Append(MakeRun(prefix, ctx.FontName, fontSize: null));
         }
 
-        // 見出し本文のインライン書式を反映（太字・斜体等）
+        // 見出し本文のインライン書式を反映（太字・斜体等）。
+        // フォントサイズは見出しスタイル側の固定値を使うため指定しない。
         AppendInlineRuns(para, h.Inline, ctx.FontName, fontSize: null);
         return para;
     }
 
-    // インライン書式付き本文段落（主要パス）
     private static Paragraph RenderBodyParagraph(ContainerInline? inline, Ctx ctx)
     {
         var para = new Paragraph();
@@ -336,55 +408,62 @@ public static class OpenXmlConverter
         return para;
     }
 
-    // プレーンテキスト本文段落（リスト lazy-continuation パス）
-    private static Paragraph RenderBodyParagraph(string text, Ctx ctx)
-    {
-        var para = new Paragraph();
-        para.Append(MakePlainRun(text, ctx.FontName, ctx.FontSize));
-        return para;
-    }
-
-    private static void RenderList(Body body, ListBlock list, Ctx ctx)
+    private static void RenderList(Body body, ListBlock list, Ctx ctx, int level = 0)
     {
         int numId = list.IsOrdered ? AddOrderedListInstance(ctx) : BulletNumId;
 
         foreach (var item in list.OfType<ListItemBlock>())
         {
-            bool first = true;
+            bool isItemHead = true;
             foreach (var child in item)
             {
-                var childText = child is LeafBlock leaf && leaf.Inline is not null
-                    ? ExtractText(leaf.Inline)
-                    : child is ContainerBlock nested ? GetContainerText(nested) : "";
-
-                // Markdig は空行なしの後続行をリスト項目内へ lazy continuation として
-                // 取り込む。改行で分割し、最初の行のみをリスト項目テキストとし、
-                // 後続行は独立した本文段落として出力する。
-                var lines = childText.Split('\n');
-                foreach (var line in lines)
+                // 入れ子リストは 1 段深い階層として再帰的に出力する
+                if (child is ListBlock nested)
                 {
-                    if (first)
+                    RenderList(body, nested, ctx, Math.Min(level + 1, MaxListLevel));
+                    continue;
+                }
+
+                if (child is not LeafBlock leaf) continue;
+
+                // Markdig は空行なしの後続行をリスト項目内へ lazy continuation として取り込む。
+                // 改行位置で段落を分割し、最初の段落のみをリスト項目、
+                // 後続の段落は独立した本文段落として出力する。
+                foreach (var para in BuildParagraphs(leaf.Inline, ctx, splitOnLineBreak: true))
+                {
+                    if (isItemHead)
                     {
-                        var para = new Paragraph();
-                        para.Append(new ParagraphProperties(
+                        para.PrependChild(new ParagraphProperties(
                             new NumberingProperties(
-                                new NumberingLevelReference { Val = 0 },
+                                new NumberingLevelReference { Val = level },
                                 new NumberingId { Val = numId })));
-                        para.Append(MakePlainRun(line, ctx.FontName, ctx.FontSize));
-                        body.Append(para);
-                        first = false;
+                        isItemHead = false;
                     }
-                    else
-                    {
-                        body.Append(RenderBodyParagraph(line, ctx));
-                    }
+                    body.Append(para);
                 }
             }
         }
     }
 
+    // コードブロック（``` 囲み・4 スペースインデント）を行ごとの等幅段落として出力する
+    private static void RenderCodeBlock(Body body, CodeBlock code, Ctx ctx)
+    {
+        var text = code.Lines.ToString().TrimEnd('\n');
+        foreach (var line in text.Split('\n'))
+        {
+            var para = new Paragraph();
+            para.Append(MakeRun(line, ctx.FontName, ctx.FontSize, code: true));
+            body.Append(para);
+        }
+    }
+
     private static Table RenderTable(MdTable mdTable, Ctx ctx)
     {
+        var rows = mdTable.OfType<MdTableRow>().ToList();
+        // 列数が行ごとに異なる Markdown でもセルが欠けないよう、最大列数に合わせる
+        int maxCells = rows.Count == 0 ? 0 : rows.Max(r => r.OfType<MdTableCell>().Count());
+        int columnCount = Math.Max(maxCells, 1); // 0 列だと列幅計算で 0 除算になるため下限 1
+
         var table = new Table();
         table.Append(new TableProperties(
             new TableBorders(
@@ -395,20 +474,25 @@ public static class OpenXmlConverter
                 new InsideHorizontalBorder { Val = BorderValues.Single, Size = 4 },
                 new InsideVerticalBorder { Val = BorderValues.Single, Size = 4 })));
 
-        foreach (var row in mdTable.OfType<MdTableRow>())
+        // OOXML では w:tblGrid が必須。無いと Word が「読み取れない内容」と判定することがある。
+        var grid = new TableGrid();
+        for (int i = 0; i < columnCount; i++)
+            grid.Append(new GridColumn { Width = (TableWidthTwips / columnCount).ToString() });
+        table.Append(grid);
+
+        foreach (var row in rows)
         {
+            var cells = row.OfType<MdTableCell>().ToList();
             var tr = new TableRow();
-            foreach (var cell in row.OfType<MdTableCell>())
+            for (int i = 0; i < columnCount; i++)
             {
-                var tc = new TableCell();
                 var para = new Paragraph();
-                var cellLeaf = cell.OfType<LeafBlock>().FirstOrDefault();
-                if (cellLeaf?.Inline is not null)
-                    AppendInlineRuns(para, cellLeaf.Inline, ctx.FontName, ctx.FontSize, bold: row.IsHeader);
-                else
-                    para.Append(MakePlainRun(GetContainerText(cell), ctx.FontName, ctx.FontSize, bold: row.IsHeader));
-                tc.Append(para);
-                tr.Append(tc);
+                if (i < cells.Count)
+                {
+                    var cellInline = cells[i].OfType<LeafBlock>().FirstOrDefault()?.Inline;
+                    AppendInlineRuns(para, cellInline, ctx.FontName, ctx.FontSize, bold: row.IsHeader);
+                }
+                tr.Append(new TableCell(para));
             }
             table.Append(tr);
         }
@@ -439,25 +523,45 @@ public static class OpenXmlConverter
     // インラインレンダリング（インライン書式対応）
     // ────────────────────────────────────────────────────────────────────
 
-    // Markdig の ContainerInline を走査し、書式を保持した Run 要素を段落に追加する。
-    // bold / italic は親 EmphasisInline から継承される。
+    // インライン書式を保持したまま段落を組み立てる。
+    // splitOnLineBreak = true の場合、改行位置で段落を分割する（リスト項目用）。
+    private static List<Paragraph> BuildParagraphs(
+        ContainerInline? inline, Ctx ctx, bool splitOnLineBreak)
+    {
+        var paragraphs = new List<Paragraph> { new() };
+        AppendInlineRuns(paragraphs, inline, ctx.FontName, ctx.FontSize, splitOnLineBreak);
+        return paragraphs;
+    }
+
     private static void AppendInlineRuns(
         Paragraph para, ContainerInline? container,
-        string fontName, double? fontSize,
+        string fontName, double? fontSize, bool bold = false)
+        => AppendInlineRuns([para], container, fontName, fontSize, splitOnLineBreak: false, bold);
+
+    // Markdig の ContainerInline を走査し、書式を保持した Run を最後の段落へ追加する。
+    // bold / italic は親 EmphasisInline から継承される。
+    private static void AppendInlineRuns(
+        List<Paragraph> paragraphs, ContainerInline? container,
+        string fontName, double? fontSize, bool splitOnLineBreak,
         bool bold = false, bool italic = false)
     {
         if (container is null) return;
         foreach (var inline in container)
         {
+            var para = paragraphs[^1];
             switch (inline)
             {
                 case LiteralInline lit:
-                    para.Append(MakeFormattedRun(lit.Content.ToString(), fontName, fontSize, bold, italic, code: false));
+                    para.Append(MakeRun(lit.Content.ToString(), fontName, fontSize, bold, italic));
                     break;
 
-                case CodeInline code:
+                case CodeInline codeInline:
                     // インラインコードは等幅フォント + bold/italic をリセット
-                    para.Append(MakeFormattedRun(code.Content, fontName, fontSize, bold: false, italic: false, code: true));
+                    para.Append(MakeRun(codeInline.Content, fontName, fontSize, code: true));
+                    break;
+
+                case LineBreakInline when splitOnLineBreak:
+                    paragraphs.Add(new Paragraph());
                     break;
 
                 case LineBreakInline:
@@ -472,13 +576,13 @@ public static class OpenXmlConverter
 
                 case EmphasisInline em:
                     // DelimiterCount >= 2 → 太字, == 1 → 斜体（** / __ / * / _）
-                    AppendInlineRuns(para, em, fontName, fontSize,
+                    AppendInlineRuns(paragraphs, em, fontName, fontSize, splitOnLineBreak,
                         bold: bold || em.DelimiterCount >= 2,
                         italic: italic || em.DelimiterCount == 1);
                     break;
 
                 case ContainerInline ci:
-                    AppendInlineRuns(para, ci, fontName, fontSize, bold, italic);
+                    AppendInlineRuns(paragraphs, ci, fontName, fontSize, splitOnLineBreak, bold, italic);
                     break;
             }
         }
@@ -488,23 +592,12 @@ public static class OpenXmlConverter
     // Run / RunProperties ヘルパー
     // ────────────────────────────────────────────────────────────────────
 
-    // インライン書式付き Run（body 段落・見出し・表セルで使用）
-    private static Run MakeFormattedRun(
+    private static Run MakeRun(
         string text, string fontName, double? fontSize,
-        bool bold, bool italic, bool code)
+        bool bold = false, bool italic = false, bool code = false)
     {
         var run = new Run();
         run.Append(MakeRunProperties(fontName, fontSize, bold, italic, code));
-        if (text.Length > 0)
-            run.Append(new Text(text) { Space = SpaceProcessingModeValues.Preserve });
-        return run;
-    }
-
-    // プレーンテキスト Run（リスト項目・継続段落・ヘッダーで使用）
-    private static Run MakePlainRun(string text, string fontName, double? fontSize, bool bold = false)
-    {
-        var run = new Run();
-        run.Append(MakeRunProperties(fontName, fontSize, bold, italic: false, code: false));
         if (text.Length > 0)
             run.Append(new Text(text) { Space = SpaceProcessingModeValues.Preserve });
         return run;
@@ -514,7 +607,7 @@ public static class OpenXmlConverter
         string fontName, double? fontSize,
         bool bold, bool italic, bool code)
     {
-        string actualFont = code ? "Courier New" : fontName;
+        string actualFont = code ? CodeFontName : fontName;
         var rp = new RunProperties();
         rp.Append(new RunFonts
         {
@@ -525,7 +618,8 @@ public static class OpenXmlConverter
         });
         if (fontSize is double sz)
         {
-            var halfPt = ((int)(sz * 2)).ToString();
+            // half-point 単位。0.5pt 刻みの指定を切り捨てないよう四捨五入する。
+            var halfPt = ((int)Math.Round(sz * 2)).ToString();
             rp.Append(new FontSize { Val = halfPt });
             rp.Append(new FontSizeComplexScript { Val = halfPt });
         }
@@ -535,11 +629,11 @@ public static class OpenXmlConverter
     }
 
     // ────────────────────────────────────────────────────────────────────
-    // テキスト抽出（改ページ判定・リスト lazy-continuation 分割専用）
+    // テキスト抽出（改ページ判定専用）
     // ────────────────────────────────────────────────────────────────────
 
-    // プレーンテキストのみを再帰抽出する。インライン書式情報は失われる。
-    // ページブレークパターン検出とリスト項目の行分割にのみ使用する。
+    // プレーンテキストのみを再帰抽出する。インライン書式情報は失われるため、
+    // 改ページパターンの判定にのみ使用する。
     private static string ExtractText(ContainerInline? container)
     {
         if (container is null) return "";
@@ -553,20 +647,6 @@ public static class OpenXmlConverter
                 case LineBreakInline: sb.Append('\n'); break;
                 case ContainerInline ci: sb.Append(ExtractText(ci)); break;
             }
-        }
-        return sb.ToString();
-    }
-
-    // ListItemBlock・TableCell 等の ContainerBlock からプレーンテキストを再帰抽出する。
-    private static string GetContainerText(ContainerBlock container)
-    {
-        var sb = new StringBuilder();
-        foreach (var child in container)
-        {
-            if (child is LeafBlock leaf && leaf.Inline is not null)
-                sb.Append(ExtractText(leaf.Inline));
-            else if (child is ContainerBlock nested)
-                sb.Append(GetContainerText(nested));
         }
         return sb.ToString();
     }
