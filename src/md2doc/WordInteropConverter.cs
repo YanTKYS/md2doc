@@ -199,7 +199,8 @@ internal static class WordInteropConverter
             if (block.Kind != BlockKind.Table) continue;
 
             var dataRows = block.TableRows!;
-            var colCount = dataRows[0].Count;
+            // 列数が行ごとに異なる Markdown でもセルが欠けないよう、最大列数に合わせる
+            var colCount = dataRows.Max(r => r.Count);
 
             dynamic para = doc.Paragraphs[i + 1];
             dynamic table = doc.Tables.Add(para.Range, dataRows.Count, colCount);

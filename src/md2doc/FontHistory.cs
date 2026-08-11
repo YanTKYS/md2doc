@@ -25,16 +25,14 @@ internal static class FontHistory
         }
     }
 
-    public static IReadOnlyList<string> Update(params string[] fontNames)
+    /// <summary>直近で使ったフォントを履歴の先頭へ移動し、更新後の履歴を返す。</summary>
+    public static IReadOnlyList<string> Update(string fontName)
     {
-        var current = Load().ToList();
-        // 重複を除去した後、逆順に処理することで最初の引数が先頭になる
-        foreach (var name in fontNames.Distinct().Reverse())
-        {
-            current.RemoveAll(f => f == name);
-            current.Insert(0, name);
-        }
-        var result = current.Take(MaxCount).ToList();
+        var history = Load().ToList();
+        history.RemoveAll(f => f == fontName);
+        history.Insert(0, fontName);
+
+        var result = history.Take(MaxCount).ToList();
         Save(result);
         return result;
     }

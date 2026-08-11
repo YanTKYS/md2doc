@@ -153,6 +153,61 @@ internal static class DocxInspector
             .Any(br => (string?)br.Attribute(W + "type") != "page");
     }
 
+    /// <summary>
+    /// 本文で使用されている文字サイズ（w:sz の half-point 値）を重複なく返す。
+    /// </summary>
+    internal static IReadOnlyList<string> ExtractFontSizes(string docxPath)
+        => LoadDocumentXml(docxPath).Descendants(W + "sz")
+            .Select(e => (string?)e.Attribute(W + "val") ?? "")
+            .Distinct()
+            .ToList();
+
+    // ──────────────────────────────────────────────────────────────────────
+    // リスト・表の構造検査
+    // ──────────────────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// リスト書式（w:numPr）が付いた段落のテキストと階層（w:ilvl）を出現順に返す。
+    /// 箇条書き・順序付きリストの階層構造の検証に使用する。
+    /// </summary>
+    internal static IReadOnlyList<(string Text, int Level)> ExtractListParagraphs(string docxPath)
+        => LoadDocumentXml(docxPath).Descendants(W + "p")
+            .Where(p => p.Descendants(W + "numPr").Any())
+            .Select(p => (
+                Text: string.Concat(p.Descendants(W + "t").Select(t => t.Value)),
+                Level: int.Parse((string?)p.Descendants(W + "ilvl").First().Attribute(W + "val") ?? "0")))
+            .ToList();
+
+    /// <summary>
+    /// 最初の表について、w:tblGrid の列数と各行の w:tc の数を返す。
+    /// 表が存在しない場合は (0, 空) を返す。
+    /// </summary>
+    internal static (int GridColumns, IReadOnlyList<int> RowCellCounts) InspectFirstTable(string docxPath)
+    {
+        var table = LoadDocumentXml(docxPath).Descendants(W + "tbl").FirstOrDefault();
+        if (table is null) return (0, []);
+
+        var gridColumns = table.Elements(W + "tblGrid").Elements(W + "gridCol").Count();
+        var rowCellCounts = table.Elements(W + "tr").Select(tr => tr.Elements(W + "tc").Count()).ToList();
+        return (gridColumns, rowCellCounts);
+    }
+
+    /// <summary>
+    /// numbering.xml の abstractNum ごとに定義された階層（w:lvl）の数を返す。
+    /// </summary>
+    internal static IReadOnlyList<int> NumberingLevelCounts(string docxPath)
+    {
+        using var zip = ZipFile.OpenRead(docxPath);
+        var entry = zip.GetEntry("word/numbering.xml");
+        if (entry is null) return [];
+
+        using var stream = entry.Open();
+        return XDocument.Load(stream)
+            .Descendants(W + "abstractNum")
+            .Select(a => a.Elements(W + "lvl").Count())
+            .ToList();
+    }
+
     // ──────────────────────────────────────────────────────────────────────
     // 内部ヘルパー
     // ──────────────────────────────────────────────────────────────────────

@@ -372,4 +372,143 @@ public class OpenXmlConverterTests : IDisposable
             ["表の前", "箇条書き1", "箇条書き2", "表の後の箇条書き", "本文"]);
         Assert.True(ok, msg);
     }
+
+    // ──────────────────────────────────────────────────────────────────
+    // v0.7.2 バグ修正の回帰テスト
+    // ──────────────────────────────────────────────────────────────────
+
+    [Fact]
+    public void CodeBlock_Fenced_LinesRenderedWithCodeFont()
+    {
+        const string md = "説明文\n\n```\ndotnet build\ndotnet test\n```\n\n後の段落";
+        var path = TempDocx();
+        Convert(md, path);
+
+        var paras = DocxInspector.ExtractParagraphTexts(path);
+        var (ok, msg) = DocxInspector.VerifyOrder(paras,
+            ["説明文", "dotnet build", "dotnet test", "後の段落"]);
+        Assert.True(ok, msg);
+        Assert.True(DocxInspector.HasRunWithFont(path, "dotnet build", "Courier New"),
+            "コードブロックが等幅フォントで出力されていません。");
+    }
+
+    [Fact]
+    public void CodeBlock_Indented_LinesRendered()
+    {
+        const string md = "説明文\n\n    indented code\n\n後の段落";
+        var path = TempDocx();
+        Convert(md, path);
+
+        Assert.Contains(DocxInspector.ExtractParagraphTexts(path), p => p.Contains("indented code"));
+    }
+
+    [Fact]
+    public void NestedList_ItemsRenderedAsSeparateListParagraphs()
+    {
+        const string md = "- 親1\n  - 子A\n  - 子B\n- 親2";
+        var path = TempDocx();
+        Convert(md, path);
+
+        (string, int)[] expected = [("親1", 0), ("子A", 1), ("子B", 1), ("親2", 0)];
+        Assert.Equal(expected, DocxInspector.ExtractListParagraphs(path));
+    }
+
+    [Fact]
+    public void NestedList_NumberingDefinesEveryLevel()
+    {
+        const string md = "1. 手順1\n   1. 詳細A\n2. 手順2";
+        var path = TempDocx();
+        Convert(md, path);
+
+        // 箇条書き・順序付きの両方の雛形が同じ階層数を持つ
+        Assert.All(DocxInspector.NumberingLevelCounts(path), count => Assert.Equal(3, count));
+    }
+
+    [Fact]
+    public void ListItem_InlineFormatting_Preserved()
+    {
+        const string md = "- **重要** な項目\n- `md2doc.exe` を実行する";
+        var path = TempDocx();
+        Convert(md, path);
+
+        Assert.True(DocxInspector.HasRunWithTextAndProperty(path, "重要", "b"),
+            "リスト項目内の太字が反映されていません。");
+        Assert.True(DocxInspector.HasRunWithFont(path, "md2doc.exe", "Courier New"),
+            "リスト項目内のインラインコードが等幅フォントで出力されていません。");
+    }
+
+    [Fact]
+    public void ListItem_LazyContinuation_BecomesBodyParagraph()
+    {
+        const string md = "- 箇条書きB\n本文2";
+        var path = TempDocx();
+        Convert(md, path);
+
+        // リスト項目は1行目のみ。後続行は本文段落として出力される。
+        (string, int)[] expectedItems = [("箇条書きB", 0)];
+        Assert.Equal(expectedItems, DocxInspector.ExtractListParagraphs(path));
+        Assert.Contains(DocxInspector.ExtractParagraphTexts(path), p => p == "本文2");
+    }
+
+    [Fact]
+    public void Table_HasGridForEveryColumn()
+    {
+        const string md = "| A | B | C |\n|---|---|---|\n| 1 | 2 | 3 |";
+        var path = TempDocx();
+        Convert(md, path);
+
+        var (gridColumns, rowCellCounts) = DocxInspector.InspectFirstTable(path);
+        int[] expectedCells = [3, 3];
+        Assert.Equal(3, gridColumns);
+        Assert.Equal(expectedCells, rowCellCounts);
+    }
+
+    [Fact]
+    public void Table_RowWithExtraCells_KeepsAllCells()
+    {
+        // 2行目のセル数がヘッダー行より多い
+        const string md = "| A | B |\n|---|---|\n| 1 | 2 | 3 |";
+        var path = TempDocx();
+        Convert(md, path);
+
+        var (gridColumns, rowCellCounts) = DocxInspector.InspectFirstTable(path);
+        int[] expectedCells = [3, 3];
+        Assert.Equal(3, gridColumns);
+        Assert.Equal(expectedCells, rowCellCounts);
+        Assert.Contains(DocxInspector.ExtractParagraphTexts(path), p => p.Contains("3"));
+    }
+
+    [Fact]
+    public void FontSize_HalfPointValue_IsRounded()
+    {
+        // 11.3pt → 22.6 half-point。切り捨てると 22（11pt）となり指定より小さくなる。
+        var path = TempDocx();
+        OpenXmlConverter.ConvertToDocx(markdown: "本文テキスト", outputPath: path,
+            bodyFontName: "MS Gothic", bodyFontSize: 11.3,
+            numberHeadings: false,
+            headerText: null, headerAlignment: 0,
+            addPageNumbers: false, footerAlignment: 1);
+
+        Assert.Contains("23", DocxInspector.ExtractFontSizes(path));
+    }
+
+    [Fact]
+    public void Convert_LeavesNoTemporaryFileBehind()
+    {
+        var path = TempDocx();
+        Convert("# 見出し\n本文", path);
+
+        Assert.True(File.Exists(path));
+        Assert.False(File.Exists(path + ".tmp"), "一時ファイルが残っています。");
+    }
+
+    [Fact]
+    public void Convert_ExistingOutput_IsReplaced()
+    {
+        var path = TempDocx();
+        File.WriteAllText(path, "古い内容");
+        Convert("新しい本文", path);
+
+        Assert.Contains(DocxInspector.ExtractParagraphTexts(path), p => p.Contains("新しい本文"));
+    }
 }

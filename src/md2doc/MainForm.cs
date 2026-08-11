@@ -12,9 +12,12 @@ public sealed class MainForm : Form
     private readonly RadioButton _fileInputRadio = new() { Text = "ファイル入力", AutoSize = true };
 
     // Markdown 入力エリア
+    // MaxLength = 0 は「上限なし」。既定値（32767 文字）のままでは長い文書を
+    // 貼り付け・ドロップした際に無警告で切り捨てられる。
     private readonly TextBox _markdownTextBox = new()
     {
-        Multiline = true, ScrollBars = ScrollBars.Both, WordWrap = false, Dock = DockStyle.Fill
+        Multiline = true, ScrollBars = ScrollBars.Both, WordWrap = false, Dock = DockStyle.Fill,
+        MaxLength = 0,
     };
     private readonly Button _clearButton = new() { Text = "クリア", AutoSize = true };
 
@@ -230,24 +233,24 @@ public sealed class MainForm : Form
         _headerNoneRadio.CheckedChanged += (_, _) => { if (_headerNoneRadio.Checked) RefreshHeaderMode(); };
         _headerFileNameRadio.CheckedChanged += (_, _) => { if (_headerFileNameRadio.Checked) RefreshHeaderMode(); };
         _headerCustomRadio.CheckedChanged += (_, _) => { if (_headerCustomRadio.Checked) RefreshHeaderMode(); };
-        _bodyRecentFontCombo.SelectedIndexChanged += (_, _) => SyncRecentToMain(_bodyRecentFontCombo, _bodyFontCombo);
+        _bodyRecentFontCombo.SelectedIndexChanged += (_, _) => SyncRecentFontToMain();
         _openFileButton.Click += (_, _) => OpenLastOutputFile();
         _openFolderButton.Click += (_, _) => OpenLastOutputFolder();
         _convertButton.Click += async (_, _) => await ConvertAsync();
-
-        RefreshInputMode();
-        RefreshHeaderMode();
 
         // 保存済み設定を復元（フォント・各種設定・ウィンドウサイズ）
         var settings = UserSettings.Load();
         _lastOutputFolder = settings.LastOutputFolder;
         ApplySettings(settings);
 
-        // ApplySettings でメインコンボの選択が確定してから候補を初期化する
-        var history = FontHistory.Load();
-        PopulateRecentFontCombo(_bodyRecentFontCombo, _bodyFontCombo, history);
+        // 復元後の選択状態に合わせて有効・無効と出力先候補を確定させる。
+        // （復元前に実行すると、テキスト入力時に選べない「元ファイル名」ヘッダーが
+        //   選択されたまま残ってしまう）
+        RefreshInputMode();
+        RefreshHeaderMode();
 
-        SuggestOutputPath();
+        // ApplySettings でメインコンボの選択が確定してから候補を初期化する
+        PopulateRecentFontCombo(FontHistory.Load());
     }
 
     protected override void OnFormClosing(FormClosingEventArgs e)
@@ -355,26 +358,25 @@ public sealed class MainForm : Form
 
     private const string RecentFontPlaceholder = "── 履歴から選択 ──";
 
-    private void PopulateRecentFontCombo(ComboBox recentCombo, ComboBox mainCombo, IReadOnlyList<string> history)
+    private void PopulateRecentFontCombo(IReadOnlyList<string> history)
     {
         _suppressFontSync = true;
         try
         {
-            recentCombo.Items.Clear();
-            var valid = history.Where(f => Array.IndexOf(_allFonts, f) >= 0).ToList();
-            if (valid.Count == 0)
+            _bodyRecentFontCombo.Items.Clear();
+            var valid = history.Where(f => Array.IndexOf(_allFonts, f) >= 0).ToArray();
+            if (valid.Length == 0)
             {
-                recentCombo.Items.Add("（履歴なし）");
-                recentCombo.SelectedIndex = 0;
-                recentCombo.Enabled = false;
+                _bodyRecentFontCombo.Items.Add("（履歴なし）");
+                _bodyRecentFontCombo.Enabled = false;
             }
             else
             {
-                recentCombo.Items.Add(RecentFontPlaceholder);
-                recentCombo.Items.AddRange(valid.ToArray<object>());
-                recentCombo.SelectedIndex = 0;
-                recentCombo.Enabled = true;
+                _bodyRecentFontCombo.Items.Add(RecentFontPlaceholder);
+                _bodyRecentFontCombo.Items.AddRange(valid);
+                _bodyRecentFontCombo.Enabled = true;
             }
+            _bodyRecentFontCombo.SelectedIndex = 0;
         }
         finally
         {
@@ -382,16 +384,15 @@ public sealed class MainForm : Form
         }
     }
 
-    private void SyncRecentToMain(ComboBox recentCombo, ComboBox mainCombo)
+    private void SyncRecentFontToMain()
     {
         if (_suppressFontSync) return;
-        if (!recentCombo.Enabled) return;
-        var selected = recentCombo.SelectedItem as string;
-        // プレースホルダー行は何もしない
-        if (selected is null || selected == RecentFontPlaceholder) return;
-        var idx = mainCombo.FindStringExact(selected);
+        // プレースホルダー行・履歴なし行は何もしない
+        if (_bodyRecentFontCombo.SelectedItem is not string selected
+            || selected == RecentFontPlaceholder) return;
+        var idx = _bodyFontCombo.FindStringExact(selected);
         if (idx >= 0)
-            mainCombo.SelectedIndex = idx;
+            _bodyFontCombo.SelectedIndex = idx;
     }
 
     private static int GetSelectedAlignment(RadioButton leftRadio, RadioButton centerRadio)
@@ -403,8 +404,9 @@ public sealed class MainForm : Form
 
     private void ApplySettings(UserSettings s)
     {
-        if (s.WindowWidth >= 500) Width = s.WindowWidth;
-        if (s.WindowHeight >= 400) Height = s.WindowHeight;
+        // 復元値が小さすぎると操作できない画面になるため MinimumSize を下限にする
+        Width = Math.Max(s.WindowWidth, MinimumSize.Width);
+        Height = Math.Max(s.WindowHeight, MinimumSize.Height);
 
         var bIdx = _bodyFontCombo.FindStringExact(s.BodyFontName);
         if (bIdx >= 0) _bodyFontCombo.SelectedIndex = bIdx;
@@ -450,8 +452,9 @@ public sealed class MainForm : Form
         FooterAlignment = GetSelectedAlignment(_footerAlignLeftRadio, _footerAlignCenterRadio),
         ConversionEngine = _engineOpenXmlRadio.Checked ? "OpenXml" : "WordCom",
         LastOutputFolder = _lastOutputFolder,
-        WindowWidth = Width,
-        WindowHeight = Height,
+        // 最大化中は最大化後のサイズではなく、元の（通常表示時の）サイズを保存する
+        WindowWidth = WindowState == FormWindowState.Normal ? Width : RestoreBounds.Width,
+        WindowHeight = WindowState == FormWindowState.Normal ? Height : RestoreBounds.Height,
     };
 
     private void SuggestOutputPath()
@@ -523,24 +526,45 @@ public sealed class MainForm : Form
         if (string.IsNullOrEmpty(_lastOutputPath)) return;
         if (!File.Exists(_lastOutputPath))
         {
-            MessageBox.Show(this, "ファイルが見つかりません。", "エラー",
-                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            ShowWarning("ファイルが見つかりません。");
             return;
         }
-        Process.Start(new ProcessStartInfo { FileName = _lastOutputPath, UseShellExecute = true });
+        StartProcess(
+            new ProcessStartInfo { FileName = _lastOutputPath, UseShellExecute = true },
+            "Wordファイルを開けませんでした。");
     }
 
     private void OpenLastOutputFolder()
     {
         if (string.IsNullOrEmpty(_lastOutputPath)) return;
         var folder = Path.GetDirectoryName(_lastOutputPath);
-        if (string.IsNullOrEmpty(folder) || !Directory.Exists(folder)) return;
-        Process.Start(new ProcessStartInfo
+        if (string.IsNullOrEmpty(folder) || !Directory.Exists(folder))
         {
-            FileName = "explorer.exe",
-            Arguments = $"/select,\"{_lastOutputPath}\""
-        });
+            ShowWarning("保存先フォルダが見つかりません。");
+            return;
+        }
+        StartProcess(
+            new ProcessStartInfo { FileName = "explorer.exe", Arguments = $"/select,\"{_lastOutputPath}\"" },
+            "保存先フォルダを開けませんでした。");
     }
+
+    // 関連付け未設定などで Process.Start は例外を投げる。
+    // 未処理のままだとアプリごと終了するため、必ずここで捕捉する。
+    private void StartProcess(ProcessStartInfo startInfo, string failureMessage)
+    {
+        try
+        {
+            Process.Start(startInfo);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error(failureMessage, ex);
+            ShowWarning($"{failureMessage}\n{ex.Message}");
+        }
+    }
+
+    private void ShowWarning(string message) =>
+        MessageBox.Show(this, message, "md2doc", MessageBoxButtons.OK, MessageBoxIcon.Warning);
 
     private void RefreshInputMode()
     {
@@ -595,7 +619,8 @@ public sealed class MainForm : Form
             _resultLabel.Text = "変換中... 0%";
 
             var markdown = GetMarkdownInput();
-            var outputPath = _outputFilePathTextBox.Text.Trim();
+            var outputPath = NormalizeOutputPath(_outputFilePathTextBox.Text.Trim());
+            _outputFilePathTextBox.Text = outputPath;
             var bodyFontName = (string?)_bodyFontCombo.SelectedItem ?? "MS Gothic";
             var bodyFontSize = (double)_bodyFontSizeNumeric.Value;
             var numberHeadings = _headingNumberCheck.Checked;
@@ -641,8 +666,7 @@ public sealed class MainForm : Form
             _openFileButton.Enabled = true;
             _openFolderButton.Enabled = true;
 
-            var history = FontHistory.Update(bodyFontName);
-            PopulateRecentFontCombo(_bodyRecentFontCombo, _bodyFontCombo, history);
+            PopulateRecentFontCombo(FontHistory.Update(bodyFontName));
 
             CaptureSettings().Save();
             var engineLabel = useOpenXml ? "[Open XML]" : "[Word COM]";
@@ -651,13 +675,36 @@ public sealed class MainForm : Form
         catch (Exception ex)
         {
             AppLog.Error("変換失敗", ex);
-            _resultLabel.Text = $"変換失敗: {ex.Message}";
+            // 例外メッセージをそのままラベルへ出すとレイアウトが崩れ、
+            // 内容にも気付きにくいため、要約はラベル・詳細はダイアログで伝える。
+            _resultLabel.Text = "変換に失敗しました。";
+            MessageBox.Show(this, DescribeFailure(ex), "変換失敗",
+                MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
         finally
         {
             _convertButton.Enabled = true;
         }
     }
+
+    // 出力ファイルを Word で開いたまま変換すると書き込みに失敗する。
+    // 発生頻度が高いため、原因と対処が分かる日本語メッセージに置き換える。
+    private static string DescribeFailure(Exception ex) => ex switch
+    {
+        // FileNotFoundException / DirectoryNotFoundException も IOException 派生のため先に判定する
+        FileNotFoundException or DirectoryNotFoundException => ex.Message,
+        IOException or UnauthorizedAccessException =>
+            "出力ファイルに書き込めませんでした。\n" +
+            "ファイルを Word などで開いている場合は閉じてから、もう一度実行してください。\n\n" +
+            $"詳細: {ex.Message}",
+        _ => ex.Message,
+    };
+
+    // 拡張子なしで保存すると Word で開けないファイルになるため補う
+    private static string NormalizeOutputPath(string path) =>
+        string.IsNullOrEmpty(path) || path.EndsWith(".docx", StringComparison.OrdinalIgnoreCase)
+            ? path
+            : path + ".docx";
 
     private string GetMarkdownInput()
     {

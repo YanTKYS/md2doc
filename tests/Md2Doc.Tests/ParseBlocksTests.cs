@@ -107,6 +107,33 @@ public class ParseBlocksTests
     }
 
     [Fact]
+    public void ParseBlocks_NumberHeadings_H4DoesNotConsumeH3Counter()
+    {
+        const string md = "# 章\n## 節\n### 項\n#### 補足\n### 項2";
+        var blocks = MarkdownParser.ParseBlocks(md, numberHeadings: true);
+        var headings = blocks.Where(b => b.Kind == BlockKind.Heading).ToList();
+
+        Assert.Equal("1. 章", headings[0].Text);
+        Assert.Equal("1.1 節", headings[1].Text);
+        Assert.Equal("1.1.1 項", headings[2].Text);
+        // H4 は H3 スタイルで出力するが、番号は付けずカウンタも進めない
+        Assert.Equal("補足", headings[3].Text);
+        Assert.Equal(3, headings[3].HeadingLevel);
+        Assert.Equal("1.1.2 項2", headings[4].Text);
+    }
+
+    [Fact]
+    public void ParseBlocks_CodeFence_ContentKeptAndFenceRemoved()
+    {
+        const string md = "説明\n```\ndotnet build\n**そのまま**\n```\n後の段落";
+        var blocks = MarkdownParser.ParseBlocks(md, false);
+        var texts = blocks.Where(b => b.Kind == BlockKind.Paragraph).Select(b => b.Text).ToList();
+
+        Assert.Equal(["説明", "dotnet build", "**そのまま**", "後の段落"], texts);
+        Assert.DoesNotContain(blocks, b => b.Text.Contains('`'));
+    }
+
+    [Fact]
     public void ParseBlocks_PageBreak_DetectedCorrectly()
     {
         const string md = "段落1\n<!-- pagebreak -->\n段落2\n---pagebreak---\n段落3";
