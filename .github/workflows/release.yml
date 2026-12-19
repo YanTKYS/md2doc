@@ -15,18 +15,20 @@ jobs:
       contents: write
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Setup .NET
-        uses: actions/setup-dotnet@v5
+        uses: actions/setup-dotnet@v6
         with:
           dotnet-version: '8.0.x'
 
       - name: Parse release note
         id: release_note
         shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
         run: |
-          $version = "${{ inputs.version }}"
+          $version = $env:VERSION
           $lines = Get-Content "docs/release-note.md" -Encoding UTF8
           $inSection = $false
           $title = $version
@@ -73,8 +75,10 @@ jobs:
       - name: Create zip
         id: zip
         shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
         run: |
-          $version = "${{ inputs.version }}"
+          $version = $env:VERSION
           $zipName = "md2doc_${version}.zip"
           $stagingDir = "zip_staging"
 
